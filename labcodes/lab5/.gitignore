@@ -1,0 +1,17 @@
+# ---- 构建产物 ----
+obj/
+bin/
+*.o
+*.d
+*.img
+
+# ---- 构建 / 调试中间文件 ----
+*.asm
+*.sym
+.qemu.out
+.gdb.in
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+*.swp
+.DS_Store
