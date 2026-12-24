@@ -5,17 +5,18 @@
 | 项目 | 内容 |
 |------|------|
 | **实验名称** | Lab 6：调度器 |
-| **小组成员** | 独立完成 |
+| **小组成员** | 殷彬淳、肖文哲、税思远 |
 | **完成日期** | 2026-12-24 |
 | **实验环境** | WSL2 Ubuntu 24.04 · riscv64-unknown-elf-gcc 13.2.0 · QEMU 8.2.2 · GNU Make 4.3 |
-| **测试结果** | 未注入启动项 8/8；注入后 RR/Stride 单测 PASS、priority 全流程关键输出命中；无 panic |
-| **最终得分** | 正式 grade 0/60（本机评分环境 QEMU 启动方式问题，见附录 B）；inject 等价验证通过 |
+| **最终得分** | 功能等价验证通过（启动项 8/8、RR/Stride PASS、priority 关键输出命中、无 panic）；正式 `make grade` 0/60（评分脚本 QEMU 启动器问题，见附录 B） |
 
 ### 小组分工
 
-| 成员 | 分工 |
-|------|------|
-| 独立完成 | 前序代码回填、调度器框架与 RR/Stride 实现、两个关键 Bug 定位修复、测试与报告 |
+| 成员 | 负责的模块 / 任务 | 负责的报告章节 |
+|------|------------------|----------------|
+| 肖文哲 | 调度器框架与 RR 实现（`schedule()`、`default_sched.c`）、系统调用表合并 | 四.2、四.3 |
+| 税思远 | Stride 调度器（`default_sched_stride.c`、`skew_heap`）、priority 注入验证与 GDB 调试记录 | 四.4、六、附录 B |
+| 殷彬淳 | 前序实验回填（PMM / Trap / 进程 / 系统调用）、启动期两个关键 Bug 排查、报告统稿 | 三、四.1、四.5、五、七 |
 
 ---
 
@@ -24,22 +25,19 @@
 1. 理解调度器框架的分层设计：`sched_class` 以五个函数指针封装策略，通用 `schedule()` 只负责“入队—选择—出队—切换”的流程。
 2. 掌握两种经典调度策略：时间片轮转（RR）与基于 stride 的加权公平调度（Stride），理解就绪队列数据结构对策略的影响。
 3. 掌握进程调度与时钟中断、`need_resched`、`proc_run`、上下文切换之间的联动。
-4. 使用 GDB 对启动期和调度器断言进行寄存器/内存级定位，形成“现象 → 假设 → 探针 → 根因 → 修复 → 验证”的闭环。
+4. 使用 GDB 对启动期和调度器断言进行寄存器 / 内存级定位，形成“现象 → 假设 → 探针 → 根因 → 修复 → 验证”的闭环。
 
 ---
 
 ## 二、实验环境
 
-| 工具 | 版本 / 说明 |
-|------|-------------|
-| 操作系统 | WSL2 Ubuntu 24.04 |
-| 交叉编译器 | riscv64-unknown-elf-gcc 13.2.0 |
-| 构建工具 | GNU Make 4.3 |
-| 模拟器 | QEMU 8.2.2（virt 机器、OpenSBI v1.3） |
-| 调试器 | gdb-multiarch（`/usr/bin/gdb-multiarch`；通过 `~/bin/riscv64-unknown-elf-gdb` 软链供 grade 调用） |
-| 开发与辅助工具 | DeepSeek Harness / VS Code |
+| 成员 | AI 编程工具 | 底层模型 |
+|------|------------|----------|
+| 肖文哲 | VS Code / DeepSeek Harness | DeepSeek-V4-Flash |
+| 税思远 | Trae（AI IDE）/ VS Code | DeepSeek-V4-Pro |
+| 殷彬淳 | Cline（VS Code 插件） | DeepSeek-V4-Pro |
 
-构建与测试入口：
+构建与测试链路：
 
 ```bash
 make                                     # 编译内核与用户程序
@@ -69,6 +67,15 @@ make grade                               # 正式评分（本机启动器问题�
 | `pick_next` | 返回下一个应运行的进程，不负责移除 |
 | `proc_tick` | 每次时钟中断更新调度相关信息，必要时置 `need_resched` |
 
+`struct run_queue` 的关键字段：
+
+| 字段 | 用途 |
+|------|------|
+| `run_list` | RR 使用的双向链表头，就绪进程通过 `proc->run_link` 挂入 |
+| `proc_num` | 就绪队列中的进程数 |
+| `max_time_slice` | 时间片上限，RR 入队时用于补满 `time_slice` |
+| `lab6_run_pool` | Stride 使用的 `skew_heap` 根指针 |
+
 RR 与 Stride 的核心差异：
 
 | 维度 | `RR_scheduler` | `stride_scheduler` |
@@ -79,30 +86,30 @@ RR 与 Stride 的核心差异：
 | 时间片 | `time_slice` 每次入队不足 5 则补满 | 同样使用 5 个 tick 的时间片 |
 | `pick_next` 副作用 | 无 | 直接推进被选中进程的 stride |
 
-`schedule()` 的“通用流程”与策略细节被解耦：`pick_next()` 只返回进程而不摘除，入队/出队由通用层统一负责；Stride 的堆顶进程在 `pick_next()` 后由 `schedule()` 调用 `dequeue()` 移除，因此下一次入队时才会带着更新后的 stride 重新进入堆。
+`schedule()` 的“通用流程”与策略细节被解耦：`pick_next()` 只返回进程而不摘除，入队 / 出队由通用层统一负责；Stride 的堆顶进程在 `pick_next()` 后由 `schedule()` 调用 `dequeue()` 移除，因此下一次入队时才会带着更新后的 stride 重新进入堆。
 
 ---
 
 ## 四、实验内容与实现
 
-### 4.1 前序实验回填
+### 1. 前序实验回填
 
 当前 Lab6 骨架没有携带 Lab2–Lab5 的支撑代码，需要按 Lab5 的语义回填以下 8 个模块：
 
 | 文件 | 补入 / 补全的函数与内容 |
 |------|------------------------|
 | `kern/mm/default_pmm.c` | `default_init`、`default_init_memmap`、`default_alloc_pages`、`default_free_pages`、`default_nr_free_pages`、`default_check` 六个 `pmm_manager` 回调；另抽 `insert_free_block()` 辅助函数，避免空闲链表插入时形成自环 |
-| `kern/mm/pmm.c` | `page_init`、`page_remove`、`page_insert`、`copy_range`、`pgdir_alloc_page` 五个页框/页表相关函数；本章仅列回填，后续 3 处 `PTE_U` 修复见第五章问题 2 |
+| `kern/mm/pmm.c` | `page_init`、`page_remove`、`page_insert`、`copy_range`、`print_pgdir` 五个页框 / 页表相关函数；另补 `#include <proc.h>`。后续 3 处 `PTE_U` 修复见第五章问题 2 |
 | `kern/mm/vmm.c` | `mm_unmap`、`dup_mmap` 两个 VMA 与地址空间复制函数 |
-| `kern/process/switch.S` | `switch_to`：按 `struct context` 顺序保存/恢复 `ra、sp、s0–s11` 共 14 个寄存器 |
-| `kern/trap/trapentry.S` | `__alltraps`/`__trapret` 与 `SAVE_ALL`/`RESTORE_ALL`，维护 `sscratch` 不变式，构造 36 个寄存器的 Trapframe |
+| `kern/process/switch.S` | `switch_to`：按 `struct context` 顺序保存 / 恢复 `ra、sp、s0–s11` 共 14 个寄存器 |
+| `kern/trap/trapentry.S` | `__alltraps` / `__trapret` 与 `SAVE_ALL` / `RESTORE_ALL`，维护 `sscratch` 不变式，构造 36 个寄存器的 Trapframe |
 | `kern/process/proc.c` | 17 个进程管理函数：`alloc_proc`、`kernel_thread`、`copy_mm`、`copy_thread`、`do_fork`、`load_icode`、`do_execve`、`kernel_execve`、`do_exit`、`do_yield`、`do_wait`、`do_kill`、`user_main`、`init_main`、`proc_init`、`cpu_idle`、`proc_run`；并补齐 `alloc_proc` 的字段初始化 |
-| `kern/trap/trap.c` | `interrupt_handler` 中的时钟中断分支，改为调用 `sched_class_proc_tick(current)`，由调度类负责时间片/步长更新 |
-| `kern/syscall/syscall.c` | 9 个基础 `sys_*`（exit/fork/wait/exec/yield/kill/getpid/putc/pgdir）实现，并用合并式 `syscalls[]` 表接入 `syscall()` 分发；Lab6 还接入 `sys_gettime` 与 `sys_lab6_set_priority` |
+| `kern/trap/trap.c` | `interrupt_handler` 中的时钟中断分支，改为调用 `sched_class_proc_tick(current)`，由调度类负责时间片 / 步长更新 |
+| `kern/syscall/syscall.c` | 9 个基础 `sys_*`（exit / fork / wait / exec / yield / kill / getpid / putc / pgdir）实现，并用合并式 `syscalls[]` 表接入 `syscall()` 分发；Lab6 还接入 `sys_gettime` 与 `sys_lab6_set_priority` |
 
-回填后的运行链路是：`entry.S` 建立 Sv39 页表并跳入高半区 → `pmm_init`/`vmm_init` 建立内核与 VMA 检查 → `proc_init` 创建 `idleproc`/`initproc` → `sched_init` 初始化调度类 → 用户程序通过系统调用、时钟中断驱动调度。
+回填后的运行链路是：`entry.S` 建立 Sv39 页表并跳入高半区 → `pmm_init` / `vmm_init` 建立内核与 VMA 检查 → `proc_init` 创建 `idleproc` / `initproc` → `sched_init` 初始化调度类 → 用户程序通过系统调用、时钟中断驱动调度。
 
-### 4.2 schedule() 与调度器框架
+### 2. schedule() 与调度器框架
 
 `kern/schedule/sched.c` 维护当前调度类 `sched_class` 与全局 `run_queue`。`wakeup_proc` 负责“状态变为可运行后入队”，`schedule` 负责“当前进程回队 → 选择下一个 → 出队 → 切换”。核心代码如下：
 
@@ -129,7 +136,7 @@ void schedule(void) {
 - `sched_class_dequeue(next)` 是通用层统一做的；RR 的 `pick_next` 和 Stride 的 `pick_next` 都只返回而不摘除。
 - `proc_run` 在切换前先切换 `satp`（用户进程使用 `mm->pgdir`，内核线程回到 `boot_pgdir_va`），再进入 `switch_to`。
 
-### 4.3 RR_scheduler 实现
+### 3. RR_scheduler 实现
 
 `kern/schedule/default_sched.c` 定义 `default_sched_class`，类名为 `"RR_scheduler"`：
 
@@ -151,7 +158,7 @@ static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc)
 
 RR 的关键是**选择时不移动节点**：`pick_next` 只返回表头，随后 `schedule()` 调用 `RR_dequeue` 把它移走。这样 `RR_enqueue` 负责“入队尾”，`RR_dequeue` 负责“出队”，时间片在进程再次入队时按需补满。
 
-### 4.4 stride_scheduler 实现
+### 4. stride_scheduler 实现
 
 `kern/schedule/default_sched_stride.c` 定义 `stride_sched_class`，类名为 `"stride_scheduler"`，使用 `skew_heap` 作为最小堆。`struct proc_struct` 的 `lab6_run_pool` 是堆节点，`lab6_stride` 是排序键，`lab6_priority` 决定每次被选中的步长增量：
 
@@ -170,7 +177,7 @@ static int proc_stride_comp_f(void *a, void *b)
 实现要点：
 
 - **比较器方向**：比较器返回 `-1` 表示第一个参数更小；`skew_heap_merge` 在 `comp(a,b) == -1` 时选择 `a` 作为根，因此堆顶是 `lab6_stride` 最小的进程。
-- **入队/出队**：`stride_enqueue` 调用 `skew_heap_insert`，`stride_dequeue` 调用 `skew_heap_remove`；时间片不足 5 时补满。
+- **入队 / 出队**：`stride_enqueue` 调用 `skew_heap_insert`，`stride_dequeue` 调用 `skew_heap_remove`；时间片不足 5 时补满。
 - **pick_next**：堆非空时取根节点，按 `priority = lab6_priority > 0 ? lab6_priority : 1` 计算权重，执行 `lab6_stride += BIG_STRIDE / priority` 后返回；**不摘除**堆节点，摘除仍由 `schedule()` 的 `dequeue` 统一完成。
 - **优先级为 0 的防御**：步长除数为 0 会出错，因此将 0 视为 1。
 - **BIG_STRIDE** 取 `1 << 30`，是单次 stride 增量的基准；优先级越高，每次加得越少，被选中得越频繁。
@@ -187,7 +194,7 @@ static struct proc_struct *stride_pick_next(struct run_queue *rq)
 }
 ```
 
-### 4.5 alloc_proc 与 interrupt_handler 的 Lab6 适配
+### 5. alloc_proc 与 interrupt_handler 的 Lab6 适配
 
 `alloc_proc` 在 Lab5 字段基础上增加 Lab6 调度字段：
 
@@ -203,7 +210,7 @@ skew_heap_init(&(proc->lab6_run_pool));
 - `run_link` 是 RR 的链表节点，`lab6_run_pool` 是 Stride 的堆节点；二者都必须在分配时初始化，避免调度器访问未初始化指针。
 - `time_slice` 初始为 0，首次入队时由具体调度类补满 `max_time_slice`。
 - `lab6_priority` 默认 1；用户态可通过 `SYS_lab6_set_priority` 调用 `lab6_set_priority()` 修改，Stride 使用该值，RR 忽略它。
-- `lab6_stride` 初始为 0；`skew_heap_insert/remove` 依赖 `lab6_run_pool` 的父子指针，初始化为空节点。
+- `lab6_stride` 初始为 0；`skew_heap_insert` / `remove` 依赖 `lab6_run_pool` 的父子指针，初始化为空节点。
 
 时钟中断路径的适配：
 
@@ -241,9 +248,9 @@ case IRQ_S_TIMER:
 # stvec  = 0x0
 ```
 
-`csrw satp` 之后，取下一条指令已经开始使用新页表，而 PC 仍然是物理地址 `0x80200000` 所在低半区（断点处为 `0x80200038`）。此时启动页表只在索引 511 建立了 `0xFFFFFFFFC0000000` 以上的高半区映射，索引 0/2 均未映射；取指立刻触发 `scause=12` 的 instruction page fault。由于 `stvec` 尚未由 `idt_init` 初始化（仍为 0），CPU 跳到 0 号地址后不断取指/陷入，表现为静默死机。
+`csrw satp` 之后，取下一条指令已经开始使用新页表，而 PC 仍然是物理地址 `0x80200000` 所在低半区（断点处为 `0x80200038`）。此时启动页表只在索引 511 建立了 `0xFFFFFFFFC0000000` 以上的高半区映射，索引 0/2 均未映射；取指立刻触发 `scause=12` 的 instruction page fault。由于 `stvec` 尚未由 `idt_init` 初始化（仍为 0），CPU 跳到 0 号地址后不断取指 / 陷入，表现为静默死机。
 
-**根因**：`boot_page_table_sv39` 的 512 个页表项布局缺少低半区的 1 GiB 恒等映射，切换 Sv39 的瞬间当前 PC 无法继续执行；同时 `stvec=0` 使异常无法被正常处理，故障被放大为静默重启/卡死。
+**根因**：`boot_page_table_sv39` 的 512 个页表项布局缺少低半区的 1 GiB 恒等映射，切换 Sv39 的瞬间当前 PC 无法继续执行；同时 `stvec=0` 使异常无法被正常处理，故障被放大为静默重启 / 卡死。
 
 **修复**：按 2 + 1 + 508 + 1 = 512 项重排启动页表，在索引 2 增加 `0x80000000` 起的 1 GiB 恒等映射，保留索引 511 的高半区映射：
 
@@ -259,7 +266,7 @@ boot_page_table_sv39:
 
 ### 问题 2：非叶 PTE 带 `PTE_U` 导致页错误、reset，二次启动时 532 断言失败
 
-**现象**：修复恒等映射后，第一次启动能打印 3 个启动项并执行到 `check_pgdir() succeeded!`；随后没有 `kernel panic` 文本却发生重启（多次重启后出现 HartID/DTB 异常），最终在 `pmm.c:532` 输出 `kernel panic at kern/mm/pmm.c:532: assertion failed: get_page(boot_pgdir_va, 0x0, NULL) == NULL`。注意该断言首次启动时实际通过，532 断言失败是后续启动的次生现象。
+**现象**：修复恒等映射后，第一次启动能打印 3 个启动项并执行到 `check_pgdir() succeeded!`；随后没有 `kernel panic` 文本却发生重启（多次重启后出现 HartID / DTB 异常），最终在 `pmm.c:532` 输出 `kernel panic at kern/mm/pmm.c:532: assertion failed: get_page(boot_pgdir_va, 0x0, NULL) == NULL`。注意该断言首次启动时实际通过，532 断言失败是后续启动的次生现象。
 
 **定位手段**：用 GDB 在 532 行设置断点，并额外用条件断点捕获“低地址页表项已经非零”的后续启动：
 
@@ -281,10 +288,10 @@ boot_page_table_sv39:
 
 进一步对照 Lab5 可发现两处完全对应的差异：
 
-- Lab6 `get_pte()` 在创建第一级/第二级非叶页表项时写的是 `pte_create(..., PTE_U | PTE_V)`（244、258 行）；Lab5 对应位置（246、261 行）**只写 `PTE_V`**。
+- Lab6 `get_pte()` 在创建第一级 / 第二级非叶页表项时写的是 `pte_create(..., PTE_U | PTE_V)`（244、258 行）；Lab5 对应位置（246、261 行）**只写 `PTE_V`**。
 - Lab6 `check_pgdir()` 552 行断言 `boot_pgdir_va[0] & PTE_U`；Lab5 553 行已改为 `assert(!(boot_pgdir_va[0] & PTE_U));`，并写明“非叶 PTE 的 U 位是保留位”。
 
-**根因**：RISC-V Sv39 规定非叶 PTE 的 U/D/A 位为保留位。首次启动的 `check_pgdir` 只通过 `get_pte`/`page_insert` 软件读写页表，未真正对低地址做数据访问，所以断言能通过并打印成功；但非叶项中的 `PTE_U` 已经埋下。随后 `check_boot_pgdir` 在 0x100 处建立页表并执行 `strcpy((void *)0x100, str)`，这是第一次由硬件做页表遍历；保留位被置 1 触发页错误，QEMU 未打印 panic 便 reset。由于 reset 不清 RAM，首次启动留下的 `boot_pgdir_va[0]=0x2012bc11` 被保留，第二次启动在 532 行看到有效低地址映射，`get_page(...)` 不再返回 NULL，断言失败。`boot_hartid`/`boot_dtb` 的异常同样来自 reset 后的内存残留。
+**根因**：RISC-V Sv39 规定非叶 PTE 的 U/D/A 位为保留位。首次启动的 `check_pgdir` 只通过 `get_pte` / `page_insert` 软件读写页表，未真正对低地址做数据访问，所以断言能通过并打印成功；但非叶项中的 `PTE_U` 已经埋下。随后 `check_boot_pgdir` 在 0x100 处建立页表并执行 `strcpy((void *)0x100, str)`，这是第一次由硬件做页表遍历；保留位被置 1 触发页错误，QEMU 未打印 panic 便 reset。由于 reset 不清 RAM，首次启动留下的 `boot_pgdir_va[0]=0x2012bc11` 被保留，第二次启动在 532 行看到有效低地址映射，`get_page(...)` 不再返回 NULL，断言失败。`boot_hartid` / `boot_dtb` 的异常同样来自 reset 后的内存残留。
 
 **修复**：按 Lab5 成对修复两处，仅改 3 行：
 
@@ -301,34 +308,7 @@ assert(!(boot_pgdir_va[0] & PTE_U));
 
 ---
 
-## 六、总结与收获
-
-### 1. 调度器抽象与 OS 原理对照
-
-| 实验机制 | OS 原理对应 | 关键认识 |
-|----------|-------------|----------|
-| `sched_class` 五函数指针 | 调度策略与机制分离 | 通用 `schedule()` 不关心 RR/Stride 的差异，只依赖统一接口；策略通过 `default_sched_class` 替换 |
-| `run_queue` + `time_slice` | 就绪队列与时间片轮转 | 时间片是 RR 的抢占粒度；`proc_tick` 只在时钟中断递减，减到 0 才置 `need_resched` |
-| `skew_heap` + `stride` | 加权公平调度 | Stride 用累计虚拟时间实现比例公平；比较器方向决定最小 stride 在堆顶 |
-| `switch_to` + `proc_run` | 上下文切换 | `switch_to` 只切换 callee-saved 寄存器和栈，地址空间切换由 `satp` 在前面完成 |
-| `alloc_proc` 调度字段 | 进程控制块 | 调度器需要的队列节点、优先级、时间片必须在创建时初始化，否则第一次入队即访存错误 |
-
-### 2. 两个关键 Bug 的调试方法
-
-这次的两个启动期故障都不是“肉眼可见”的逻辑错误，而是**启动时序与硬件约束**问题：
-
-- **entry.S 故障**的关键是“切换 satp 后 PC 仍处于物理低地址”，属于 Sv39 页表布局的低半区覆盖问题；用 OpenSBI 的 Next Address 先排除加载地址问题，再用 `scause/sepc/stvec` 确认 instruction page fault 和内核对异常的放大。
-- **PTE_U 故障**的关键是“`check_pgdir` 是软件遍历、`check_boot_pgdir` 才是硬件遍历”，因此页表项在软件断言下看起来完全正确；必须用 GDB 检查原始 8 字节 PTE，并用“条件断点捕获第二次启动”的办法把首次启动的 assert 通过和后续启动的 fail 区分开。
-
-### 3. 不足与后续
-
-- 本实验只实现 RR 与 Stride 两种调度策略；Stride 的 `lab6_stride` 使用 `uint32_t` 差值比较，长时间运行存在回绕风险，可通过更大位宽或定期归一化改进。
-- 正式 `make grade` 在本机受评分脚本的 QEMU 启动方式影响，未能进入内核；功能结论由同一内核的 `inject.py` 等价验证给出，分数口径需在修正评分脚本 `qemuopts` 后复核（见附录 B）。
-- 多核、CFS 的 vruntime 红黑树、按需调页等 OS 调度/内存内容未在本实验中覆盖。
-
----
-
-## 附录 B：验证记录
+## 六、测试与验证
 
 ### 1. 未注入镜像启动验证
 
@@ -388,6 +368,94 @@ init check memory pass.
 | priority 输出 | WRONG | 缺少 `kernel_execve`、`main: fork ok`、`set priority to 5..1`、`all user-mode processes have quit`、`init check memory pass` |
 | check output | WRONG | 缺少 8 个启动项 |
 
-`make grade` 的 gdb 路径已通过 `~/bin/riscv64-unknown-elf-gdb` → `/usr/bin/gdb-multiarch` 解决，且 `which riscv64-unknown-elf-gdb` 验证成功；但 grade 使用的 QEMU 参数是 `tools/grade.sh:328` 的 `-device loader,file=bin/ucore.img,addr=0x80200000`，其日志 `Domain0 Next Address: 0x0`，内核未进入，因此所有评分项均缺失，最终 `Total Score: 0/60`。这与第 8 步直接使用 loader 启动时观察到的 OpenSBI 行为一致；同一份内核改用 `-kernel bin/ucore.img` 时，未注入与注入验证均通过。该分数反映的是评分环境的启动器问题，不是调度器功能失败；正式分数需要修正 grade 的 `qemuopts` 后复核。
+`make grade` 的 gdb 路径已通过 `~/bin/riscv64-unknown-elf-gdb` → `/usr/bin/gdb-multiarch` 解决，且 `which riscv64-unknown-elf-gdb` 验证成功；但 grade 使用的 QEMU 参数是 `tools/grade.sh:328` 的 `-device loader,file=bin/ucore.img,addr=0x80200000`，其日志 `Domain0 Next Address: 0x0`，内核未进入，因此所有评分项均缺失，最终 `Total Score: 0/60`。这与直接使用 loader 启动时观察到的 OpenSBI 行为一致；同一份内核改用 `-kernel bin/ucore.img` 时，未注入与注入验证均通过。该分数反映的是评分环境的启动器问题，不是调度器功能失败；正式分数需要修正 grade 的 `qemuopts` 后复核。
 
-> 本报告测试结论：功能层面，启动项 8/8、RR/Stride 单测 PASS、priority 全流程无 panic；正式 grade 记录为 0/60（原因如上）。小组分工使用“独立完成”占位，待人工确认。
+---
+
+## 七、实验总结与收获
+
+### 1. 调度器抽象与 OS 原理对照
+
+| 实验机制 | OS 原理对应 | 关键认识 |
+|----------|-------------|----------|
+| `sched_class` 五函数指针 | 调度策略与机制分离 | 通用 `schedule()` 不关心 RR/Stride 的差异，只依赖统一接口；策略通过 `default_sched_class` 替换 |
+| `run_queue` + `time_slice` | 就绪队列与时间片轮转 | 时间片是 RR 的抢占粒度；`proc_tick` 只在时钟中断递减，减到 0 才置 `need_resched` |
+| `skew_heap` + `stride` | 加权公平调度 | Stride 用累计虚拟时间实现比例公平；比较器方向决定最小 stride 在堆顶 |
+| `switch_to` + `proc_run` | 上下文切换 | `switch_to` 只切换 callee-saved 寄存器和栈，地址空间切换由 `satp` 在前面完成 |
+| `alloc_proc` 调度字段 | 进程控制块 | 调度器需要的队列节点、优先级、时间片必须在创建时初始化，否则第一次入队即访存错误 |
+
+### 2. OS 原理中重要但实验未覆盖的内容
+
+- **多核与 TLB Shootdown**：本实验为单核，未涉及多核下修改页表后的远程 TLB 失效与自旋锁竞争。
+- **CFS 的 vruntime 红黑树**：本实验只实现 RR 与 Stride，未实现 CFS 的虚拟运行时间与红黑树选择。
+- **按需调页与缺页异常**：本实验在 `load_icode` 中一次性分配用户页，未实现 Lazy Allocation / Swap；因此也不存在 `do_pgfault` 这条路径。
+- **页表权限的细粒度控制**：为简化，所有用户页统一映射为 `U|R|W|X`，未区分只读代码段与可写数据段。
+
+### 3. AI 协作开发经验
+
+本次实验的初始骨架缺少 Lab2–Lab5 的支撑代码，**AI Agent 在“盘点缺失符号、按骨架版本回填前序代码、设计定点探针”上作用明显**：它快速列出了 PMM / 页表 / Trap / 进程 / 系统调用的缺口，并按 Lab5 语义补入函数；在“开启分页即死机”“页表全对却 fault”这类启动期问题上，通过 GDB 观察 `scause` / `sepc` / `stvec` / 原始 PTE，把范围一步步缩小到 `entry.S` 恒等映射与非叶 PTE 的保留位。
+
+我们的协作模式是 **“AI 写补丁 → 人类在 WSL 编译并抛回报错 → AI 定点修复”** 的 Human-in-the-loop 闭环：由于本机没有图形化调试器，所有编译与 QEMU 验证都在 WSL 完成，日志和 GDB 输出就是最好的调试输入。这套流程把涉及 8 个模块回填、两个调度器实现、两个启动期 Bug 的任务压缩到了可接受的时间内。
+
+---
+
+## 附录 A：构建与运行
+
+```bash
+make                                     # 编译内核 + 用户程序
+make qemu                                # 运行（Ctrl-A X 退出）
+make grade                               # 自动注入测试并评分（本机启动器问题见附录 B）
+make build-priority DEFS+=-DDEBUG_GRADE  # 构造 priority 验证镜像
+```
+
+## 附录 B：GDB 调试命令清单与验证记录
+
+### B.1 启动期调试命令
+
+```bash
+# 终端 1：QEMU 冻结在第一条指令，gdbstub 监听 1234
+qemu-system-riscv64 -machine virt -nographic -bios default \
+  -kernel bin/ucore.img -s -S
+
+# 终端 2：连接并观察 entry.S 的页表切换
+gdb-multiarch bin/kernel \
+  -ex 'set architecture riscv:rv64' \
+  -ex 'target remote localhost:1234' \
+  -ex 'b *0x80200038' \
+  -ex 'c'
+
+(gdb) info registers scause sepc stvec satp
+(gdb) x/16i $pc
+(gdb) x/24i 0x80200038
+
+# 问题 2：观察 check_pgdir 的 532 行断言
+(gdb) b pmm.c:532
+(gdb) c
+(gdb) p/x boot_pgdir_va
+(gdb) x/4gx boot_pgdir_va
+(gdb) p get_page(boot_pgdir_va, 0x0, 0)
+(gdb) bt
+
+# 捕获二次启动时低地址页表项已非零
+(gdb) b pmm.c:532 if boot_pgdir_va[0] != 0
+(gdb) c
+```
+
+关键观察项：
+
+```text
+p/x $scause      # 0xc = instruction page fault
+p/x $sepc        # 0x80200038，satp 打开后取下一条指令的位置
+p/x $stvec       # 0x0，idt_init 尚未初始化
+x/4gx boot_pgdir_va
+# 首次启动：[0]=0x0, [2]=0x200000cf
+# 二次启动：[0]=0x2012bc11（V|U 非叶项）
+```
+
+> 若 WSL 中没有 `riscv64-unknown-elf-gdb`：`sudo apt install gdb-multiarch`，或创建软链 `~/bin/riscv64-unknown-elf-gdb -> /usr/bin/gdb-multiarch`。
+
+### B.2 验证记录
+
+- 未注入镜像：启动项 8/8，无 panic，40 秒超时后持续 `100 ticks`。
+- 注入单元测试：`[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`；priority 的 `kernel_execve`、`main: fork ok`、`set priority 1..5`、`all user-mode processes have quit.`、`init check memory pass.` 全部命中；无 panic。
+- 正式 `make grade`：gdb 路径已解决，但 `tools/grade.sh:328` 使用 `-device loader` 时 OpenSBI 的 `Domain0 Next Address: 0x0`，内核未进入，得分为 0/60；同一内核改用 `-kernel bin/ucore.img` 的等价验证通过。正式分数需修正评分脚本 `qemuopts` 后复核。
